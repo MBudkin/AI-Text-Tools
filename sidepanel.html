@@ -15,6 +15,9 @@
     .title{min-width:0;flex:1}.title strong,.title span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.title strong{font-size:13px;font-weight:650}.title span{color:var(--text-3);font-size:11px}
     .temporary-button.active{color:var(--warning-text);background:var(--warning-soft)}
     body.temporary .app-header{border-bottom-color:var(--warning);background:linear-gradient(var(--warning-soft),var(--warning-soft)),var(--surface)}
+    .update-bar{flex:0 0 auto;display:flex;align-items:center;gap:6px;padding:6px 6px 6px 10px;border-bottom:1px solid var(--accent-border);color:var(--text-2);background:var(--accent-soft);font-size:12px}
+    .update-bar span{flex:1;min-width:0}.update-bar strong{color:var(--text)}
+    .update-bar .btn{min-height:26px;padding:0 9px;font-size:12px;text-decoration:none}
     .draft-controls{flex:0 0 auto;display:grid;gap:7px;padding:9px 10px;border-bottom:1px solid var(--border);background:var(--surface)}
     .contexts{display:flex;flex-wrap:wrap;gap:5px}
     .context{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:3px 10px;border:1px solid var(--border-strong);border-radius:999px;cursor:pointer;color:var(--text-2);background:var(--surface-2);font-size:12px;line-height:20px}
@@ -107,6 +110,12 @@
     <button class="icon-btn" id="expand" type="button"></button>
     <button class="icon-btn" id="theme" type="button"></button>
   </header>
+  <div id="updateBar" class="update-bar hidden" role="status">
+    <span id="updateText"></span>
+    <a id="updateDownload" class="btn" target="_blank" rel="noopener">Скачать</a>
+    <button id="updateExtensions" class="btn" type="button" title="Открыть chrome://extensions, чтобы нажать «Обновить» на карточке расширения">Расширения</button>
+    <button id="updateDismiss" class="icon-btn sm" type="button" title="Скрыть до следующей версии" aria-label="Скрыть до следующей версии"></button>
+  </div>
   <section id="draftControls" class="draft-controls">
     <div id="contexts" class="contexts" role="group" aria-label="Контекст запроса"></div>
     <label id="pageLinkOption" class="page-link-option hidden"><input id="includePageLinks" type="checkbox">Учитывать ссылки страницы <span id="pageLinkCount"></span></label>

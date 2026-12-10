@@ -26,6 +26,7 @@ if (state.isWindow) $("expand").classList.add("hidden");
 setupChrome();
 registerPanel();
 init();
+renderUpdateBar();
 
 async function init() {
   await loadTab(state.tabId);
@@ -50,6 +51,22 @@ function pickerModels() {
   if (state.modelCatalog.length) return state.modelCatalog;
   return [...new Set([state.draft?.model, state.session?.model, ...state.recentModels].filter(Boolean))].map(id => ({ id, name: id }));
 }
+
+// GitHub has a newer version: point to the download and the extensions page.
+async function renderUpdateBar() {
+  const { updateInfo, updateDismissed } = await chrome.storage.local.get(["updateInfo", "updateDismissed"]);
+  const latest = availableUpdate(updateInfo);
+  $("updateBar").classList.toggle("hidden", !latest || updateDismissed === latest);
+  if (!latest) return;
+  $("updateText").innerHTML = `Доступна версия <strong>${escapeHtml(latest)}</strong> · у вас ${escapeHtml(chrome.runtime.getManifest().version)}`;
+  $("updateText").title = "Скачайте архив (или выполните git pull), замените файлы в папке расширения, затем нажмите «Обновить» на карточке AI Text Tools в chrome://extensions и перезагрузите открытые вкладки.";
+  $("updateDownload").href = UPDATE_ZIP_URL;
+  $("updateDismiss").dataset.version = latest;
+}
+$("updateDismiss").innerHTML = icon("x");
+$("updateDismiss").addEventListener("click", event => chrome.storage.local.set({ updateDismissed: event.currentTarget.dataset.version }));
+$("updateExtensions").addEventListener("click", openExtensionsPage);
+chrome.storage.onChanged.addListener((changes, areaName) => { if (areaName === "local" && (changes.updateInfo || changes.updateDismissed)) renderUpdateBar(); });
 
 // Open panels announce themselves through storage so content scripts publish
 // live selection only while someone can see it (see content.js).

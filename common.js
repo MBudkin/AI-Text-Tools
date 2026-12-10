@@ -323,6 +323,30 @@ function highlightCode(code) {
   code.dataset.highlighted = "1";
 }
 
+/* ---------- Extension updates ---------- */
+
+const UPDATE_REPO_URL = "https://github.com/MBudkin/AI-Text-Tools";
+const UPDATE_ZIP_URL = `${UPDATE_REPO_URL}/archive/refs/heads/main.zip`;
+
+function compareVersions(a, b) {
+  const left = String(a || "").split(".").map(Number), right = String(b || "").split(".").map(Number);
+  for (let index = 0; index < Math.max(left.length, right.length); index++) {
+    const difference = (left[index] || 0) - (right[index] || 0);
+    if (difference) return Math.sign(difference);
+  }
+  return 0;
+}
+
+// The newer version published on GitHub, or "" when this copy is up to date.
+function availableUpdate(updateInfo) {
+  const latest = updateInfo?.latestVersion;
+  return latest && compareVersions(latest, chrome.runtime.getManifest().version) > 0 ? latest : "";
+}
+
+function openExtensionsPage() {
+  chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` });
+}
+
 /* ---------- Code line wrapping ---------- */
 
 let codeWrapPreference = false;

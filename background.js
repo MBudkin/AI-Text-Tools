@@ -242,9 +242,33 @@ async function refreshModelCatalog({ force = false } = {}) {
   }
 }
 
+/* Update check. An unpacked extension cannot replace its own files, so the
+   newest version on GitHub is only announced; the user updates the folder. */
+const UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/MBudkin/AI-Text-Tools/main/manifest.json";
+
+async function checkForUpdate({ force = false } = {}) {
+  const { updateInfo = null } = await storageGet("local", ["updateInfo"]);
+  if (!force && Date.now() - Number(updateInfo?.checkedAt || 0) < DAILY_MAX_AGE) return updateInfo;
+  try {
+    const response = await fetch(UPDATE_MANIFEST_URL, { cache: "no-store", credentials: "omit" });
+    if (!response.ok) throw new Error(`GitHub: HTTP ${response.status}`);
+    const latestVersion = String((await response.json())?.version || "");
+    if (!/^\d+(\.\d+){0,3}$/.test(latestVersion)) throw new Error("GitHub: в manifest.json нет корректной версии");
+    const info = { latestVersion, checkedAt: Date.now(), error: null };
+    await storageSet("local", { updateInfo: info });
+    return info;
+  } catch (error) {
+    // checkedAt stays unchanged, so the next 6-hour alarm retries.
+    const info = { ...(updateInfo || {}), error: { message: `Не удалось проверить обновления: ${error.message}`, at: Date.now() } };
+    await storageSet("local", { updateInfo: info }).catch(() => {});
+    throw new Error(info.error.message);
+  }
+}
+
 function runDailyRefresh() {
   refreshUsdRubRate().catch(error => console.warn(error.message));
   refreshModelCatalog().catch(error => console.warn(error.message));
+  checkForUpdate().catch(error => console.warn(error.message));
 }
 
 // Checked every 6 hours; the rate and the catalog are refetched once they are
@@ -265,6 +289,7 @@ chrome.storage.onChanged?.addListener((changes, areaName) => {
 chrome.runtime.onInstalled.addListener(async () => {
   await initializeExtension();
   scheduleDailyRefresh();
+  checkForUpdate({ force: true }).catch(error => console.warn(error.message));
 });
 chrome.runtime.onStartup.addListener(async () => {
   await createContextMenus((await getSettings()).menuItems);
@@ -1192,6 +1217,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         chrome.runtime.sendMessage({ action: "AI_SURFACE_OWNER", sourceTabId: targetTab.id, surfaceOwner: "sidepanel", newChat: true, savedChat: true }).catch(() => {});
         return { ok: true };
       }
+      case "CHECK_FOR_UPDATE":
+        return { ok: true, updateInfo: await checkForUpdate({ force: true }) };
       case "REFRESH_USD_RUB_RATE":
         return { ok: true, rate: await refreshUsdRubRate({ force: true, source: message.source }) };
       case "STOP_AI_CHAT":

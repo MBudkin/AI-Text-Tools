@@ -30,6 +30,8 @@
     #savebar{position:sticky;bottom:12px;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:18px;padding:10px 12px 10px 16px;border:1px solid var(--border-strong);border-radius:12px;background:color-mix(in srgb,var(--surface) 92%,transparent);box-shadow:var(--shadow);backdrop-filter:blur(10px)}#status{color:var(--text-3);font-size:12px}#status.ok{color:var(--success)}#status.error{color:var(--danger-text)}#status.dirty{color:var(--warning-text)}
     .rub-places{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px 16px;margin:0;padding:10px 12px 12px;border:1px solid var(--border);border-radius:var(--radius)}.rub-places legend{padding:0 4px;color:var(--text-2);font-size:12.5px;font-weight:600}.rub-places:disabled{opacity:.55}
     .rate-box{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface-2)}.rate-box .help{margin:0;font-size:12.5px}.rate-box .help.error,.model-loader .help.error{color:var(--danger-text)}
+    .update-steps{margin:12px 0 0;padding-left:20px;font-size:12.5px;line-height:1.7}.update-steps a,.link-button{color:var(--accent)}
+    .link-button{display:inline;min-height:0;padding:0;border:0;background:none;font:inherit;text-decoration:underline;cursor:pointer}.link-button:hover:not(:disabled){color:var(--accent);background:none}
     .model-loader{display:flex;flex-direction:column;justify-content:flex-end;gap:6px}.model-loader button{width:100%;height:38px}
     @media(max-width:800px){.layout{display:block;padding:15px}aside{position:static;margin-bottom:20px}nav{display:flex;overflow:auto}.grid,.prompt-grid,.info-grid{grid-template-columns:1fr}section{padding:16px}}
   </style>
@@ -37,7 +39,7 @@
 <body>
   <div class="layout">
     <aside><div class="brand"><img src="icon48.png" alt=""><div><h1>AI Text Tools</h1><div class="version" id="version">Manifest V3</div></div></div><nav>
-      <a href="#connection">Подключение</a><a href="#behavior">Модели и поведение</a><a href="#prompts">Промпты</a><a href="#page">Страница и кэш</a><a href="#currency">Валюта</a><a href="#about">Возможности</a><a href="history.html" target="_blank">История ↗</a>
+      <a href="#connection">Подключение</a><a href="#behavior">Модели и поведение</a><a href="#prompts">Промпты</a><a href="#page">Страница и кэш</a><a href="#currency">Валюта</a><a href="#updates">Обновления</a><a href="#about">Возможности</a><a href="history.html" target="_blank">История ↗</a>
     </nav></aside>
     <main>
       <section id="connection"><h2>Подключение API</h2><p class="lead">OpenRouter с расширенной интеграцией или другой совместимый с OpenAI Chat Completions API.</p><div class="grid">
@@ -88,6 +90,14 @@
         <label id="manualRateField">Курс вручную, ₽ за $1<input id="rubManualRate" type="number" min="1" max="10000" step="0.01"></label>
         <div class="rate-box full" id="rateBox"><span class="help" id="rateStatus">Курс ещё не загружен.</span><button id="refreshRate" type="button">Обновить курс сейчас</button></div>
       </div></section>
+
+      <section id="updates"><h2>Обновления</h2><p class="lead">Раз в сутки расширение сверяет свою версию с GitHub. Заменить свои файлы оно не может: Chrome не обновляет распакованные расширения сам.</p>
+        <div class="rate-box"><span class="help" id="updateStatus">Проверка ещё не выполнялась.</span><div class="toolbar-actions"><button id="checkUpdate" type="button">Проверить сейчас</button><a class="button" id="openRepo" target="_blank" rel="noopener">GitHub ↗</a></div></div>
+        <div id="updateSteps" class="hidden"><ol class="help update-steps">
+          <li>Скачайте <a id="updateZip" target="_blank" rel="noopener">архив новой версии</a> и распакуйте его поверх папки расширения. Если папка — клон репозитория, достаточно <code>git pull</code>.</li>
+          <li>Откройте <button id="openExtensions" class="link-button" type="button">страницу расширений</button> и нажмите «Обновить» на карточке AI Text Tools.</li>
+          <li>Перезагрузите открытые вкладки, чтобы на них подключилась новая версия.</li>
+        </ol></div></section>
 
       <section id="about"><h2>Что доступно</h2><p class="lead">Основные сценарии и шаблоны, которые можно использовать в промптах.</p><div class="info-grid">
         <div class="info"><strong>Горячие клавиши</strong><span>Открывают Side Panel, подхватывают выделенный текст и сразу фокусируют поле запроса.</span></div><div class="info"><strong>Контекст страницы</strong><span>Показывает объём и обновляется при смене активной вкладки.</span></div><div class="info"><strong>История чатов</strong><span>Диалоги хранятся структурированно; временные чаты не сохраняются.</span></div>

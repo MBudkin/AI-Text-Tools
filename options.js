@@ -321,6 +321,35 @@ byId("refreshRate").addEventListener("click", async () => {
 });
 chrome.storage.onChanged.addListener((changes, areaName) => { if (areaName === "local" && (changes.usdRubRate || changes.usdRubRateError)) renderRateStatus(); });
 
+async function renderUpdateStatus() {
+  const node = byId("updateStatus"), current = chrome.runtime.getManifest().version;
+  const { updateInfo } = await chrome.storage.local.get("updateInfo");
+  const latest = availableUpdate(updateInfo);
+  node.classList.remove("error");
+  if (latest) node.innerHTML = `Доступна версия <strong>${escapeHtml(latest)}</strong>, установлена ${escapeHtml(current)}.`;
+  else if (updateInfo?.latestVersion) node.textContent = `Установлена последняя версия ${current} (на GitHub — ${updateInfo.latestVersion}).`;
+  else node.textContent = `Установлена версия ${current}. Проверка ещё не выполнялась.`;
+  if (updateInfo?.checkedAt) node.append(` Проверено ${new Date(updateInfo.checkedAt).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}.`);
+  if (updateInfo?.error?.message && updateInfo.error.at > Number(updateInfo.checkedAt || 0)) { node.append(` ${updateInfo.error.message}`); node.classList.add("error"); }
+  byId("updateSteps").classList.toggle("hidden", !latest);
+}
+
+byId("openRepo").href = UPDATE_REPO_URL;
+byId("updateZip").href = UPDATE_ZIP_URL;
+byId("openExtensions").addEventListener("click", openExtensionsPage);
+byId("checkUpdate").addEventListener("click", async () => {
+  const button = byId("checkUpdate");
+  button.disabled = true; byId("updateStatus").textContent = "Проверяем GitHub…";
+  try {
+    const result = await chrome.runtime.sendMessage({ action: "CHECK_FOR_UPDATE" });
+    if (!result?.ok) throw new Error(result?.error || "Неизвестная ошибка");
+  } catch (error) { setStatus(error.message, "error"); }
+  button.disabled = false;
+  renderUpdateStatus();
+});
+chrome.storage.onChanged.addListener((changes, areaName) => { if (areaName === "local" && changes.updateInfo) renderUpdateStatus(); });
+renderUpdateStatus();
+
 function markChanged() { setStatus("Есть несохранённые изменения.", "dirty"); }
 function setStatus(message, type) { const node = byId("status"); node.textContent = message; node.className = type; }
 function escapeAttribute(value) { return escapeHtml(value); }

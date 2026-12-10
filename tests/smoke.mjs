@@ -154,8 +154,10 @@ assert.deepEqual(selectionUpdates, ["Из письма", ""]);
 chrome.runtime.sendMessage = originalRuntimeSend;
 
 syncData.apiKey = "test-key";
+let githubVersion = "6.99.0";
 globalThis.fetch = async (url, init) => {
   if (!init?.body && String(url).includes("/models")) return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+  if (String(url).includes("raw.githubusercontent.com")) return new Response(JSON.stringify({ version: githubVersion }), { status: 200, headers: { "Content-Type": "application/json" } });
   lastRequest = { url, init };
   requests.push(lastRequest);
   const requestBody = JSON.parse(init.body);
@@ -645,6 +647,22 @@ assert.ok(popupSource.includes("chrome.sidePanel.open({ tabId: activeTabId })"))
 assert.ok(popupSource.indexOf("chrome.sidePanel.open({ tabId: activeTabId })") < popupSource.indexOf('action: "OPEN_AI_FROM_POPUP"'));
 assert.ok(popupSource.includes('action: "DELETE_SAVED_AI_CHATS"'));
 assert.ok(!/<a\b(?![^>]*href)/.test(read("popup.html")), "Popup links must be focusable buttons");
+
+// Updates: the background stores the GitHub version, the pages compare it with their own.
+const updateCheck = await new Promise(resolve => messageListener({ action: "CHECK_FOR_UPDATE" }, {}, resolve));
+assert.equal(updateCheck.ok, true, updateCheck.error);
+assert.equal(updateCheck.updateInfo.latestVersion, "6.99.0");
+assert.equal(localData.updateInfo.latestVersion, "6.99.0");
+githubVersion = "<html>";
+const brokenUpdate = await new Promise(resolve => messageListener({ action: "CHECK_FOR_UPDATE" }, {}, resolve));
+assert.equal(brokenUpdate.ok, false);
+assert.equal(localData.updateInfo.latestVersion, "6.99.0", "A failed check keeps the last known version");
+assert.ok(localData.updateInfo.error.message.includes("Не удалось проверить обновления"));
+const versionHelpers = new Function("chrome", `${commonSource.match(/function compareVersions[\s\S]*?\n\}/)[0]}\n${commonSource.match(/function availableUpdate[\s\S]*?\n\}/)[0]}; return { compareVersions, availableUpdate };`)({ runtime: { getManifest: () => ({ version: "6.12.0" }) } });
+assert.equal(versionHelpers.compareVersions("6.12.10", "6.12.9"), 1);
+assert.equal(versionHelpers.compareVersions("6.12", "6.12.0"), 0);
+assert.equal(versionHelpers.availableUpdate({ latestVersion: "6.13.0" }), "6.13.0");
+assert.equal(versionHelpers.availableUpdate({ latestVersion: "6.11.9" }), "", "An older GitHub version (e.g. a Develop checkout) is not offered");
 
 // Response speed: the background reports timing, the panel shows tokens/s with the total time in a tooltip.
 const timedDone = sentMessages.find(item => item.message.action === "AI_CHAT_DONE" && item.message.timing);
