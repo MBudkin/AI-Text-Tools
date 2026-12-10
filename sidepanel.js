@@ -164,7 +164,12 @@ function renderEmptyState() {
 async function runQuickPrompt(index) {
   if (state.generating || !state.tabId) return;
   hideOverflowChoice();
-  const result = await chrome.runtime.sendMessage({ action: "RUN_AI_PROMPT", tabId: state.tabId, index, selectionText: state.selectionText, temporary: state.temporary });
+  const result = await chrome.runtime.sendMessage({
+    action: "RUN_AI_PROMPT", tabId: state.tabId, index,
+    selectionText: state.selectionText, temporary: state.temporary,
+    model: $("model").value.trim(), thinking: $("thinking").value,
+    reasoningMaxTokens: Number(reasoningBudget.value) || 2000
+  });
   if (!result?.ok) toast(result?.error || "Не удалось запустить промпт");
 }
 
@@ -503,7 +508,7 @@ function enterChatState(title, model, temporary = false, thinking = "none") { st
 function updateTemporaryUI() {
   document.body.classList.toggle("temporary", state.temporary);
   const button = $("temporary"), label = state.temporary ? "Временный чат: не сохраняется в истории. Нажмите, чтобы отключить" : "Сделать чат временным (не сохранять в истории)";
-  button.innerHTML = icon("hourglass"); button.classList.toggle("active", state.temporary);
+  button.innerHTML = icon("incognito"); button.classList.toggle("active", state.temporary);
   button.setAttribute("aria-pressed", String(state.temporary)); button.title = label; button.setAttribute("aria-label", label);
   button.classList.toggle("hidden", !state.isNew && !state.temporary);
   button.disabled = !state.isNew;
@@ -525,8 +530,55 @@ async function copyText(text, button = null) {
   if (copied && button) { const previous = button.innerHTML; button.innerHTML = icon("check"); setTimeout(() => { button.innerHTML = previous; }, 1200); }
 }
 function toast(text) { const node = document.createElement("div"); node.className = "toast"; node.textContent = text; $("toasts").append(node); setTimeout(() => node.remove(), 2800); }
-function setResponseStatus(node, metadata = {}) { node.classList.remove("generating", "error"); node.dataset.complete = "1"; if (metadata.usage?.total_tokens != null) node.dataset.tokens = String(metadata.usage.total_tokens || 0); if (metadata.cost != null || metadata.usage?.cost != null) node.dataset.cost = String(metadata.cost ?? metadata.usage?.cost); node.dataset.model = metadata.model || state.session?.model || ""; refreshResponseModelLabels(); }
-function refreshResponseModelLabels() { const statuses = [...$("chat").querySelectorAll('.message.assistant .status[data-complete="1"]')], models = new Set(statuses.map(node => node.dataset.model).filter(Boolean)), showModels = models.size > 1; for (const node of statuses) { const parts = []; if (node.dataset.tokens != null && node.dataset.tokens !== "") parts.push(`${formatCount(node.dataset.tokens)} токенов`); if (node.dataset.cost != null && node.dataset.cost !== "") parts.push(formatCost(node.dataset.cost, "chat")); if (showModels && node.dataset.model) parts.push(node.dataset.model); node.textContent = parts.join(" · "); } }
+function setResponseStatus(node, metadata = {}) {
+  node.classList.remove("generating", "error"); node.dataset.complete = "1";
+  if (metadata.usage?.total_tokens != null) node.dataset.tokens = String(metadata.usage.total_tokens || 0);
+  if (metadata.cost != null || metadata.usage?.cost != null) node.dataset.cost = String(metadata.cost ?? metadata.usage?.cost);
+  const timing = metadata.timing;
+  if (timing?.totalMs != null) {
+    node.dataset.totalMs = String(timing.totalMs);
+    if (timing.firstTokenMs != null) node.dataset.firstTokenMs = String(timing.firstTokenMs);
+    const speed = responseSpeed(metadata.usage, timing);
+    if (speed) { node.dataset.speed = String(speed); node.dataset.outputTokens = String(metadata.usage.completion_tokens); }
+  }
+  node.dataset.model = metadata.model || state.session?.model || ""; refreshResponseModelLabels();
+}
+// Output tokens per second, measured from the first streamed token. Very short
+// streams (cache hits, one chunk) fall back to the whole request time.
+function responseSpeed(usage, timing) {
+  const tokens = Number(usage?.completion_tokens);
+  if (!(tokens > 0) || !timing) return 0;
+  let ms = Number(timing.generationMs);
+  if (!(ms >= 250)) ms = Number(timing.totalMs);
+  return ms > 0 ? tokens / (ms / 1000) : 0;
+}
+function formatDuration(ms) {
+  const seconds = Number(ms) / 1000;
+  if (seconds < 60) return `${seconds.toLocaleString("ru-RU", { maximumFractionDigits: seconds < 10 ? 1 : 0 })} с`;
+  return `${Math.floor(seconds / 60)} мин ${Math.round(seconds % 60)} с`;
+}
+function responseTimingPart(node) {
+  if (node.dataset.totalMs == null || node.dataset.totalMs === "") return null;
+  const speed = Number(node.dataset.speed);
+  const part = document.createElement("span"); part.className = "status-speed";
+  part.textContent = speed ? `${speed.toLocaleString("ru-RU", { maximumFractionDigits: speed < 10 ? 1 : 0 })} ток/с` : formatDuration(node.dataset.totalMs);
+  const lines = [`От отправки запроса до конца ответа: ${formatDuration(node.dataset.totalMs)}`];
+  if (node.dataset.firstTokenMs) lines.push(`Первый токен: через ${formatDuration(node.dataset.firstTokenMs)}`);
+  if (speed) lines.push(`Скорость: ${formatCount(node.dataset.outputTokens)} токенов ответа с момента первого токена`);
+  part.title = lines.join("\n");
+  return part;
+}
+function refreshResponseModelLabels() {
+  const statuses = [...$("chat").querySelectorAll('.message.assistant .status[data-complete="1"]')], models = new Set(statuses.map(node => node.dataset.model).filter(Boolean)), showModels = models.size > 1;
+  for (const node of statuses) {
+    const parts = [];
+    if (node.dataset.tokens != null && node.dataset.tokens !== "") parts.push(`${formatCount(node.dataset.tokens)} токенов`);
+    if (node.dataset.cost != null && node.dataset.cost !== "") parts.push(formatCost(node.dataset.cost, "chat"));
+    const timing = responseTimingPart(node); if (timing) parts.push(timing);
+    if (showModels && node.dataset.model) parts.push(node.dataset.model);
+    node.replaceChildren(...parts.flatMap((part, index) => index ? [" · ", part] : [part]));
+  }
+}
 
 // While streaming, a cheap state poll repairs the UI if a DONE/STOPPED event was missed.
 async function reconcileGeneration() {
@@ -668,7 +720,7 @@ chrome.runtime.onMessage.addListener(message => {
     if (!currentAssistant()) { state.localStartPending = false; loadTab(state.tabId); return; }
     scheduleCurrentUpdate(true);
     state.totalCost = Number(message.totalCost) || state.totalCost;
-    const bubble = currentAssistant(); if (bubble) setResponseStatus(bubble.querySelector(".status"), { usage: message.usage, cost: message.requestCost, model: message.model || state.currentResponseModel });
+    const bubble = currentAssistant(); if (bubble) setResponseStatus(bubble.querySelector(".status"), { usage: message.usage, cost: message.requestCost, timing: message.timing, model: message.model || state.currentResponseModel });
     showRetry();
     const model = message.model || state.session?.model || "";
     updateChatMeta(model);

@@ -55,7 +55,7 @@ let lastRequest = null;
 let sidePanelCloseCalls = 0;
 globalThis.chrome = {
   runtime: { onInstalled: new ChromeEvent(), onStartup: new ChromeEvent(), onMessage: new ChromeEvent(), sendMessage: async message => { if (message?.sourceTabId != null) sentMessages.push({ tabId: message.sourceTabId, message }); return { ok: true }; }, getURL: path => `chrome-extension://test/${path}` },
-  contextMenus: { onClicked: new ChromeEvent(), removeAll(callback) { createdMenus.length = 0; callback(); }, create(item) { createdMenus.push(item); } },
+  contextMenus: { onClicked: new ChromeEvent(), removeAll(callback) { createdMenus.length = 0; callback(); }, create(item, callback = () => {}) { createdMenus.push(item); callback(); } },
   commands: { onCommand: new ChromeEvent() },
   tabs: { onRemoved: new ChromeEvent(), query: async () => [], get: async id => ({ id, windowId: 1 }), sendMessage: async (tabId, message) => { sentMessages.push({ tabId, message }); return { ok: true }; } },
   scripting: { insertCSS: async () => {}, executeScript: async () => {} },
@@ -79,6 +79,43 @@ assert.equal(syncData.sidePanelTabBehavior, "keep-current");
 assert.ok(chrome.alarms.created.includes("daily-refresh"), "Daily refresh alarm is scheduled");
 assert.ok(chrome.alarms.cleared.includes("usd-rub-rate"), "Legacy rate alarm is removed");
 
+// Chrome completes menu operations asynchronously. Concurrent rebuilds must not overlap.
+const originalMenuRemove = chrome.contextMenus.removeAll;
+const originalMenuCreate = chrome.contextMenus.create;
+const duplicateMenuIds = [];
+let failNextMenuRemoval = false;
+chrome.contextMenus.removeAll = callback => {
+  const fail = failNextMenuRemoval;
+  failNextMenuRemoval = false;
+  if (!fail) createdMenus.length = 0;
+  setTimeout(() => {
+    if (fail) chrome.runtime.lastError = { message: "Menu removal failed" };
+    try { callback(); } finally { delete chrome.runtime.lastError; }
+  }, 0);
+};
+chrome.contextMenus.create = (item, callback = () => {}) => {
+  setTimeout(() => {
+    if (createdMenus.some(menu => menu.id === item.id)) {
+      duplicateMenuIds.push(item.id);
+      chrome.runtime.lastError = { message: `Cannot create item with duplicate id ${item.id}` };
+    } else createdMenus.push(item);
+    try { callback(); } finally { delete chrome.runtime.lastError; }
+  }, 0);
+};
+const updateMenus = () => new Promise(resolve => chrome.runtime.onMessage.listeners[0]({ action: "UPDATE_AI_CONTEXT_MENUS" }, {}, resolve));
+const menuUpdates = await Promise.all([updateMenus(), updateMenus(), updateMenus()]);
+await new Promise(resolve => setTimeout(resolve, 30));
+assert.deepEqual(duplicateMenuIds, [], "Simultaneous menu updates must not recreate the same IDs");
+assert.ok(menuUpdates.every(result => result.ok));
+assert.equal(createdMenus.length, 4 + syncData.menuItems.length, "An update response waits for every menu item to be created");
+failNextMenuRemoval = true;
+const failedMenuUpdate = await updateMenus();
+assert.equal(failedMenuUpdate.ok, false);
+assert.equal(failedMenuUpdate.error, "Menu removal failed");
+assert.equal((await updateMenus()).ok, true, "The rebuild queue recovers after an API error");
+chrome.contextMenus.removeAll = originalMenuRemove;
+chrome.contextMenus.create = originalMenuCreate;
+
 const originalQuery = chrome.tabs.query;
 const originalSendMessage = chrome.tabs.sendMessage;
 chrome.tabs.query = async () => [{ id: 20, windowId: 1 }];
@@ -90,9 +127,31 @@ chrome.tabs.sendMessage = async (tabId, message) => {
 await chrome.commands.onCommand.listeners[0]("ask-ai", { id: 20, windowId: 1 });
 const hotkeyDraft = await new Promise(resolve => chrome.runtime.onMessage.listeners[0]({ action: "GET_ACTIVE_AI_CHAT", tabId: 20 }, {}, resolve));
 assert.equal(hotkeyDraft.draft.mode, "selection");
-assert.equal(hotkeyDraft.draft.selectionText, "Выделенный фрагмент");
+assert.equal(hotkeyDraft.draft.selectionText, "Выделенный фрагмент", "Without frame results the top frame is asked directly");
+
+// Web mail shows letters in frames: the focused frame with a selection wins over the empty top document.
+const originalExecuteScript = chrome.scripting.executeScript;
+chrome.scripting.executeScript = async ({ target }) => target.allFrames ? [
+  { frameId: 0, result: { text: "", focused: false } },
+  { frameId: 7, result: { text: "Неактивный фрейм", focused: false } },
+  { frameId: 9, result: { text: "Текст письма", focused: true } }
+] : [];
+const frameSelection = await new Promise(resolve => chrome.runtime.onMessage.listeners[0]({ action: "GET_TAB_SELECTION", tabId: 20 }, {}, resolve));
+assert.equal(frameSelection.selectionText, "Текст письма");
+chrome.scripting.executeScript = originalExecuteScript;
 chrome.tabs.query = originalQuery;
 chrome.tabs.sendMessage = originalSendMessage;
+
+// Live selection: a frame that lost the selection must not clear the one in another frame.
+const selectionUpdates = [];
+const originalRuntimeSend = chrome.runtime.sendMessage;
+chrome.runtime.sendMessage = async message => { if (message.action === "AI_SELECTION_UPDATED") selectionUpdates.push(message.selectionText); return { ok: true }; };
+const publishSelection = (frameId, selectionText) => new Promise(resolve => chrome.runtime.onMessage.listeners[0]({ action: "AI_SELECTION_CHANGED", selectionText }, { tab: { id: 21 }, frameId }, resolve));
+await publishSelection(5, "Из письма");
+await publishSelection(0, "");
+await publishSelection(5, "");
+assert.deepEqual(selectionUpdates, ["Из письма", ""]);
+chrome.runtime.sendMessage = originalRuntimeSend;
 
 syncData.apiKey = "test-key";
 globalThis.fetch = async (url, init) => {
@@ -128,6 +187,66 @@ assert.ok(editedTemplateUser.content.includes("СЕКРЕТНЫЙ КОНТЕКС
 assert.ok(editedTemplateUser.content.endsWith("Новая инструкция"));
 
 const messageListener = chrome.runtime.onMessage.listeners[0];
+
+// Exercise the panel button through the background handler and inspect the API request.
+const quickPromptSource = fs.readFileSync(path.join(root, "sidepanel.js"), "utf8").match(/async function runQuickPrompt\(index\) \{[\s\S]*?\n\}/)[0];
+const makeQuickPrompt = new Function("state", "$", "reasoningBudget", "chrome", "hideOverflowChoice", "toast", `${quickPromptSource}; return runQuickPrompt;`);
+const savedTemplateSettings = {
+  menuItems: syncData.menuItems,
+  defaultPromptModel: syncData.defaultPromptModel,
+  defaultThinking: syncData.defaultThinking,
+  defaultReasoningMaxTokens: syncData.defaultReasoningMaxTokens
+};
+syncData.defaultPromptModel = "default/template-model";
+syncData.defaultThinking = "low";
+syncData.defaultReasoningMaxTokens = 2345;
+syncData.menuItems = [
+  { title: "Шаблон", prompt: "Объясни: {{selectionText}}", model: "saved/template-model", thinking: "high", reasoningMaxTokens: 6789 },
+  { title: "Вопрос", prompt: "Расскажи о погоде", model: "", thinking: "default" }
+];
+for (const [tabId, index, selectionText, thinking, temporary] of [
+  [61, 0, "Выделенный текст", "custom", true],
+  [62, 1, "", "none", false]
+]) {
+  let panelMessage;
+  const controls = { model: { value: " chosen/panel-model " }, thinking: { value: thinking } };
+  const runQuickPrompt = makeQuickPrompt(
+    { tabId, selectionText, temporary, generating: false }, id => controls[id], { value: "3456" },
+    { runtime: { sendMessage: message => {
+      panelMessage = message;
+      return new Promise(resolve => messageListener(message, {}, resolve));
+    } } }, () => {}, error => assert.fail(error)
+  );
+  const requestCount = requests.length;
+  await runQuickPrompt(index);
+  assert.equal(panelMessage.model, "chosen/panel-model", "Quick-prompt buttons pass the current model immediately, without waiting for draft storage");
+  assert.equal(panelMessage.thinking, thinking);
+  assert.equal(panelMessage.reasoningMaxTokens, 3456);
+  for (let attempt = 0; attempt < 50 && !sentMessages.some(item => item.tabId === tabId && item.message.action === "AI_CHAT_DONE"); attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(sentMessages.some(item => item.tabId === tabId && item.message.action === "AI_CHAT_DONE"));
+  const body = JSON.parse(requests[requestCount].init.body);
+  assert.equal(body.model, "chosen/panel-model", "The selected panel model overrides template and default models in the API request");
+  if (thinking === "custom") assert.equal(body.reasoning.max_tokens, 3456);
+  else assert.equal(body.reasoning.effort, "none");
+  const result = await new Promise(resolve => messageListener({ action: "GET_ACTIVE_AI_CHAT", tabId }, {}, resolve));
+  assert.equal(result.session.model, "chosen/panel-model");
+  assert.equal(result.session.thinking, thinking);
+  assert.equal(result.session.temporary, temporary);
+  if (selectionText) assert.equal(result.session.context.selectionText, selectionText);
+}
+for (const [index, expectedModel, expectedThinking, expectedBudget] of [
+  [0, "saved/template-model", "high", 6789],
+  [1, "default/template-model", "low", 2345]
+]) {
+  const tabId = 63 + index;
+  await chrome.contextMenus.onClicked.listeners[0]({ menuItemId: `ai-template-${index}`, selectionText: "Контекст меню" }, { id: tabId, windowId: 1 });
+  const result = await new Promise(resolve => messageListener({ action: "GET_ACTIVE_AI_CHAT", tabId }, {}, resolve));
+  assert.equal(result.session.model, expectedModel, "Context-menu templates retain their configured model fallback");
+  assert.equal(result.session.thinking, expectedThinking);
+  assert.equal(result.session.reasoningMaxTokens, expectedBudget);
+}
+Object.assign(syncData, savedTemplateSettings);
+
 const startResponse = await new Promise(resolve => messageListener({
   action: "START_AI_CHAT",
   prompt: "Первая строка\nВторая строка",
@@ -451,7 +570,7 @@ for (const token of lightTokens) assert.ok(darkTokens.has(token), `Light token $
 for (const file of ["theme.css", "sidepanel.html", "popup.html", "history.html", "options.html"]) {
   for (const [, token] of read(file).matchAll(/var\((--[\w-]+)/g)) assert.ok(darkTokens.has(token), `${file} uses undefined token ${token}`);
 }
-for (const name of ["copy", "edit", "refresh", "sun", "moon", "monitor", "arrowUp", "stop", "trash", "hourglass"]) assert.ok(commonSource.includes(`  ${name}: '`), `Icon ${name} is missing`);
+for (const name of ["copy", "edit", "refresh", "sun", "moon", "monitor", "arrowUp", "stop", "trash", "incognito"]) assert.ok(commonSource.includes(`  ${name}: '`), `Icon ${name} is missing`);
 
 assert.ok(read("options.html").includes("Используется только при Reasoning → Custom"));
 assert.ok(read("options.html").includes('<option value="system">Как в системе</option>'));
@@ -526,5 +645,22 @@ assert.ok(popupSource.includes("chrome.sidePanel.open({ tabId: activeTabId })"))
 assert.ok(popupSource.indexOf("chrome.sidePanel.open({ tabId: activeTabId })") < popupSource.indexOf('action: "OPEN_AI_FROM_POPUP"'));
 assert.ok(popupSource.includes('action: "DELETE_SAVED_AI_CHATS"'));
 assert.ok(!/<a\b(?![^>]*href)/.test(read("popup.html")), "Popup links must be focusable buttons");
+
+// Response speed: the background reports timing, the panel shows tokens/s with the total time in a tooltip.
+const timedDone = sentMessages.find(item => item.message.action === "AI_CHAT_DONE" && item.message.timing);
+assert.ok(timedDone, "AI_CHAT_DONE carries response timing");
+assert.equal(typeof timedDone.message.timing.totalMs, "number");
+const speedSource = ["responseSpeed", "formatDuration", "responseTimingPart"].map(name => sidePanelSource.match(new RegExp(`function ${name}\\([\\s\\S]*?\\n\\}`))[0]).join("\n");
+const speedHelpers = new Function("formatCount", "document", `${speedSource}; return { responseSpeed, responseTimingPart };`)(
+  value => Number(value).toLocaleString("ru-RU"),
+  { createElement: () => ({ dataset: {} }) }
+);
+assert.equal(speedHelpers.responseSpeed({ completion_tokens: 100 }, { totalMs: 3000, generationMs: 2000 }), 50);
+assert.equal(speedHelpers.responseSpeed({ completion_tokens: 10 }, { totalMs: 1000, generationMs: 20 }), 10, "Tiny streams fall back to the whole request time");
+assert.equal(speedHelpers.responseSpeed({}, { totalMs: 1000, generationMs: 500 }), 0);
+const speedPart = speedHelpers.responseTimingPart({ dataset: { totalMs: "12345", firstTokenMs: "800", speed: "42.4", outputTokens: "500" } });
+assert.equal(speedPart.textContent, "42 ток/с");
+assert.ok(speedPart.title.includes("От отправки запроса до конца ответа: 12 с"), speedPart.title);
+assert.equal(speedHelpers.responseTimingPart({ dataset: { totalMs: "4200" } }).textContent, "4,2 с", "Without token usage the total time is shown");
 
 console.log("Smoke checks passed");

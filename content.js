@@ -22,6 +22,9 @@
       try { delete globalThis.__AI_TEXT_TOOLS_CLEANUP__; } catch {}
     }
     try { delete globalThis.__AI_TEXT_TOOLS_LOADED__; } catch {}
+    if (globalThis.__AI_TEXT_TOOLS_SELECTION__ === currentSelection) {
+      try { delete globalThis.__AI_TEXT_TOOLS_SELECTION__; } catch {}
+    }
   }
 
   function isInvalidExtensionContext(error) {
@@ -43,13 +46,43 @@
     }
   }
 
-  function currentSelection() {
-    const active = document.activeElement;
-    if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT") && typeof active.selectionStart === "number") {
-      if (active.type === "password") return "";
-      return active.value.slice(active.selectionStart, active.selectionEnd).trim();
+  const IS_TOP_FRAME = (() => { try { return window.top === window; } catch { return false; } })();
+
+  function shadowRootOf(element) {
+    try { return chrome.dom?.openOrClosedShadowRoot?.(element) || element.shadowRoot || null; } catch { return element.shadowRoot || null; }
+  }
+
+  function collectShadowRoots(root, found = []) {
+    for (const element of root.querySelectorAll("*")) {
+      const shadow = shadowRootOf(element);
+      if (shadow) { found.push(shadow); collectShadowRoots(shadow, found); }
     }
-    return window.getSelection()?.toString().trim() || "";
+    return found;
+  }
+
+  function fieldSelection(field) {
+    if (!field || !(field.tagName === "TEXTAREA" || field.tagName === "INPUT") || typeof field.selectionStart !== "number") return null;
+    if (field.type === "password") return "";
+    return field.value.slice(field.selectionStart, field.selectionEnd).trim();
+  }
+
+  // Web mail (mail.ru and others) renders letters inside shadow trees, where
+  // Chrome's window.getSelection() reports nothing; each shadow root has its own.
+  function currentSelection() {
+    let active = document.activeElement;
+    for (let shadow = active && shadowRootOf(active); shadow?.activeElement; shadow = shadowRootOf(active)) active = shadow.activeElement;
+    const field = fieldSelection(active);
+    if (field != null) return field;
+    const text = window.getSelection()?.toString().trim();
+    if (text) return text;
+    if (!document.body) return "";
+    for (const shadow of collectShadowRoots(document.body)) {
+      try {
+        const shadowText = shadow.getSelection?.()?.toString().trim();
+        if (shadowText) return shadowText;
+      } catch {}
+    }
+    return "";
   }
 
   function scheduleSelectionPublish() {
@@ -83,6 +116,8 @@
   chrome.storage.onChanged.addListener(onStorageChanged);
   chrome.storage.local.get("aiPanels").then(result => setSelectionTracking(hasOpenPanel(result.aiPanels)), () => {});
   globalThis.__AI_TEXT_TOOLS_CLEANUP__ = disconnectOrphanedContentScript;
+  // The background reads selections of every frame through scripting.executeScript.
+  globalThis.__AI_TEXT_TOOLS_SELECTION__ = currentSelection;
 
   function extractPageLinks(maxLinks = 120, maxChars = 16000) {
     const linksByUrl = new Map();
@@ -155,5 +190,6 @@
       default: return false;
     }
   }
-  chrome.runtime.onMessage.addListener(onMessage);
+  // Page context is read from the top frame; frames only publish their selection.
+  if (IS_TOP_FRAME) chrome.runtime.onMessage.addListener(onMessage);
 })();

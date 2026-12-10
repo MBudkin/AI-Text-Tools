@@ -27,6 +27,7 @@ const DEFAULTS = {
   recentChatsLimit: 6,
   sendOnEnter: true,
   theme: "system",
+  codeWrap: false,
   showRub: false,
   rubDisplay: "both",
   rubRateSource: "cbr",
@@ -41,6 +42,7 @@ const DEFAULTS = {
 const sessions = new Map();
 const activeRequests = new Map();
 const drafts = new Map();
+const selectionOwners = new Map();
 const temporaryWindows = new Map();
 
 const storageGet = (area, keys) => new Promise(resolve => chrome.storage[area].get(keys, resolve));
@@ -121,23 +123,40 @@ function replacePlaceholders(value = "", context = {}) {
   );
 }
 
+let contextMenuUpdate = Promise.resolve();
+
 function createContextMenus(menuItems = []) {
-  chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({ id: "ai-ask-selection", title: "Спросить AI о выделенном", contexts: ["selection"] });
-    chrome.contextMenus.create({ id: "ai-ask-page", title: "Спросить AI об этой странице", contexts: ["page", "selection"] });
-    chrome.contextMenus.create({ id: "ai-summarize-page", title: "Суммаризировать страницу", contexts: ["page", "selection"] });
-    chrome.contextMenus.create({ id: "ai-separator", type: "separator", contexts: ["selection"] });
+  // Installation, startup and settings can request a rebuild at the same time.
+  const update = contextMenuUpdate.catch(() => {}).then(async () => {
+    await new Promise((resolve, reject) => chrome.contextMenus.removeAll(() => {
+      const error = chrome.runtime.lastError;
+      if (error) reject(new Error(error.message)); else resolve();
+    }));
+    const items = [
+      { id: "ai-ask-selection", title: "Спросить AI о выделенном", contexts: ["selection"] },
+      { id: "ai-ask-page", title: "Спросить AI об этой странице", contexts: ["page", "selection"] },
+      { id: "ai-summarize-page", title: "Суммаризировать страницу", contexts: ["page", "selection"] },
+      { id: "ai-separator", type: "separator", contexts: ["selection"] }
+    ];
     menuItems.forEach((item, index) => {
       if (!item || !item.title || !item.prompt) return;
       const usesSelection = item.prompt.includes("{{selectionText}}");
       const usesPage = /\{\{page(Text|Title|Url)\}\}/.test(item.prompt);
-      chrome.contextMenus.create({
+      items.push({
         id: `ai-template-${index}`,
         title: item.title,
         contexts: usesSelection ? ["selection"] : usesPage ? ["page", "selection"] : ["page", "selection"]
       });
     });
+    for (const item of items) {
+      await new Promise((resolve, reject) => chrome.contextMenus.create(item, () => {
+        const error = chrome.runtime.lastError;
+        if (error) reject(new Error(error.message)); else resolve();
+      }));
+    }
   });
+  contextMenuUpdate = update;
+  return update;
 }
 
 async function initializeExtension() {
@@ -148,7 +167,7 @@ async function initializeExtension() {
   if (!stored.defaultPromptModel) migration.defaultPromptModel = stored.apiModel || DEFAULTS.defaultPromptModel;
   if (!stored.quickModel) migration.quickModel = stored.apiModel || DEFAULTS.quickModel;
   if (!stored.menuItems || !stored.menuItems.length) migration.menuItems = DEFAULT_MENU_ITEMS;
-  for (const key of ["apiProvider", "defaultThinking", "quickThinking", "defaultReasoningMaxTokens", "quickReasoningMaxTokens", "chatWindowWidth", "chatWindowCompactWidth", "rememberChatWindowWidth", "sidePanelTabBehavior", "pageSummaryPrompt", "pageContextLimit", "enableCaching", "cacheTtl", "historyLimit", "recentChatsLimit", "sendOnEnter", "theme", "showRub", "rubDisplay", "rubRateSource", "rubManualRate", "rubInChat", "rubInPopup", "rubInHistory", "rubInModels"]) {
+  for (const key of ["apiProvider", "defaultThinking", "quickThinking", "defaultReasoningMaxTokens", "quickReasoningMaxTokens", "chatWindowWidth", "chatWindowCompactWidth", "rememberChatWindowWidth", "sidePanelTabBehavior", "pageSummaryPrompt", "pageContextLimit", "enableCaching", "cacheTtl", "historyLimit", "recentChatsLimit", "sendOnEnter", "theme", "codeWrap", "showRub", "rubDisplay", "rubRateSource", "rubManualRate", "rubInChat", "rubInPopup", "rubInHistory", "rubInModels"]) {
     if (typeof stored[key] === "undefined") migration[key] = DEFAULTS[key];
   }
   if (Object.keys(migration).length) await storageSet("sync", migration);
@@ -157,7 +176,7 @@ async function initializeExtension() {
     if (!localKey) await storageSet("local", { apiKey: stored.apiKey });
     await storageRemove("sync", "apiKey");
   }
-  createContextMenus((stored.menuItems && stored.menuItems.length ? stored.menuItems : DEFAULT_MENU_ITEMS));
+  await createContextMenus((stored.menuItems && stored.menuItems.length ? stored.menuItems : DEFAULT_MENU_ITEMS));
 }
 
 /* USD → RUB rate for cost display. Public sources without API keys; the
@@ -248,14 +267,14 @@ chrome.runtime.onInstalled.addListener(async () => {
   scheduleDailyRefresh();
 });
 chrome.runtime.onStartup.addListener(async () => {
-  createContextMenus((await getSettings()).menuItems);
+  await createContextMenus((await getSettings()).menuItems);
   scheduleDailyRefresh();
   runDailyRefresh();
 });
 
 async function ensureContentScript(tabId) {
   try {
-    await chrome.tabs.sendMessage(tabId, { action: "PING_AI_TEXT_TOOLS" });
+    await chrome.tabs.sendMessage(tabId, { action: "PING_AI_TEXT_TOOLS" }, { frameId: 0 });
     return true;
   } catch {
     try {
@@ -273,9 +292,10 @@ async function getActiveTab() {
   return tab;
 }
 
+// Content scripts run in every frame; page requests go to the top document.
 async function sendToTab(tabId, message) {
   try {
-    return await chrome.tabs.sendMessage(tabId, message);
+    return await chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
   } catch (error) {
     console.warn("Failed to message tab", tabId, error);
     return null;
@@ -369,6 +389,24 @@ async function augmentWithFrameText(tabId, context, includeLinks = false, linkLi
   } catch { return context; }
 }
 
+// Selections can live in any frame (letters in web mail are often iframes), so
+// ask every frame and prefer the one the user is working in.
+async function readTabSelection(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: () => {
+      let text = "";
+      try { text = globalThis.__AI_TEXT_TOOLS_SELECTION__?.() ?? window.getSelection()?.toString().trim() ?? ""; } catch {}
+      return { text: String(text || ""), focused: document.hasFocus() };
+    } });
+    if (Array.isArray(results) && results.length) {
+      const found = results.filter(item => item?.result?.text);
+      const best = found.find(item => item.result.focused) || found.find(item => item.frameId === 0) || found[0];
+      return best?.result.text || "";
+    }
+  } catch {}
+  return (await sendToTab(tabId, { action: "GET_AI_SELECTION" }))?.selectionText || "";
+}
+
 async function openComposer(tab, mode = "auto", openPanel = true) {
   if (!tab?.id || !chrome.sidePanel) return { ok: false, error: "Боковая панель недоступна в этой версии браузера." };
   const openingPanel = openPanel ? chrome.sidePanel.open({ tabId: tab.id }).then(() => null, error => error) : Promise.resolve(null);
@@ -380,8 +418,7 @@ async function openComposer(tab, mode = "auto", openPanel = true) {
   drafts.delete(tab.id);
   if (chrome.storage.session) await chrome.storage.session.remove(`chat_${tab.id}`);
   const settings = await getSettings();
-  const selection = scriptable ? await sendToTab(tab.id, { action: "GET_AI_SELECTION" }) : null;
-  const selectionText = selection?.selectionText || "";
+  const selectionText = scriptable ? await readTabSelection(tab.id) : "";
   if (!scriptable && mode === "page") mode = "none";
   drafts.set(tab.id, {
     prompt: "",
@@ -717,6 +754,10 @@ async function generate(tabId, session, settings, historyQuery, generationOption
   // into ~40 ms batches saves an IPC round trip per token.
   const pendingDelta = { content: "", reasoning: "", images: [] };
   let lastFlush = 0;
+  // Timing for the speed shown under the answer: tokens/s is measured from the
+  // first streamed token, the tooltip shows the whole request.
+  const startedAt = Date.now();
+  let firstTokenAt = 0;
   const flushDelta = async (force = false) => {
     if (!pendingDelta.content && !pendingDelta.reasoning && !pendingDelta.images.length) return;
     if (!force && Date.now() - lastFlush < 40) return;
@@ -761,6 +802,7 @@ async function generate(tabId, session, settings, historyQuery, generationOption
           : "";
       const reasoningDelta = reasoningTextFromDelta(delta);
       const newImages = imagesFromDelta(delta);
+      if (!firstTokenAt && (contentDelta || reasoningDelta || newImages.length)) firstTokenAt = Date.now();
       answer += contentDelta;
       reasoning += reasoningDelta;
       session.partialAnswer = answer;
@@ -790,7 +832,8 @@ async function generate(tabId, session, settings, historyQuery, generationOption
     await flushDelta(true);
 
     const requestCost = Number(usage?.cost) || 0;
-    const assistantMessage = { role: "assistant", content: answer || (imageUrls.length ? "Изображение создано." : ""), reasoning, usage, cost: requestCost, model: session.model, modelChanged: Boolean(generationOptions.modelChanged) };
+    const timing = responseTiming(startedAt, firstTokenAt, Date.now());
+    const assistantMessage = { role: "assistant", content: answer || (imageUrls.length ? "Изображение создано." : ""), reasoning, usage, cost: requestCost, timing, model: session.model, modelChanged: Boolean(generationOptions.modelChanged) };
     if (reasoningDetails.length) assistantMessage.reasoning_details = reasoningDetails;
     session.messages.push(assistantMessage);
     completed = true;
@@ -802,7 +845,7 @@ async function generate(tabId, session, settings, historyQuery, generationOption
     const historyError = await saveChat(session).then(() => null, error => error);
     await updateRecentModels(session.model).catch(() => {});
     if (historyError) await emitChatEvent(tabId, { action: "AI_CHAT_META", notice: `Не удалось сохранить чат в историю: ${historyError.message}` });
-    await emitChatEvent(tabId, { action: "AI_CHAT_DONE", content: assistantMessage.content, reasoning, usage, images: imageUrls, requestCost, totalCost: session.totalCost, cacheReadTokens: usage?.prompt_tokens_details?.cached_tokens || 0, model: session.model, modelChanged: Boolean(generationOptions.modelChanged) });
+    await emitChatEvent(tabId, { action: "AI_CHAT_DONE", content: assistantMessage.content, reasoning, usage, images: imageUrls, requestCost, totalCost: session.totalCost, cacheReadTokens: usage?.prompt_tokens_details?.cached_tokens || 0, timing, model: session.model, modelChanged: Boolean(generationOptions.modelChanged) });
   } catch (error) {
     const ownsSession = activeRequests.get(tabId) === controller;
     if (ownsSession) await flushDelta(true);
@@ -820,6 +863,14 @@ async function generate(tabId, session, settings, historyQuery, generationOption
   } finally {
     if (activeRequests.get(tabId) === controller) activeRequests.delete(tabId);
   }
+}
+
+function responseTiming(startedAt, firstTokenAt, finishedAt) {
+  return {
+    totalMs: Math.max(0, finishedAt - startedAt),
+    firstTokenMs: firstTokenAt ? Math.max(0, firstTokenAt - startedAt) : null,
+    generationMs: firstTokenAt ? Math.max(0, finishedAt - firstTokenAt) : null
+  };
 }
 
 async function savePartialAnswer(tabId, session, { answer, reasoning, reasoningDetails, interrupted, modelChanged }) {
@@ -912,7 +963,7 @@ async function summarizePage(tab, openPanel = true) {
 }
 
 // Shared by the context menu and the quick-prompt chips of the side panel.
-async function runPromptTemplate(tab, index, selectionText = "", { openPanel = true, temporary = false } = {}) {
+async function runPromptTemplate(tab, index, selectionText = "", { openPanel = true, temporary = false, model, thinking, reasoningMaxTokens } = {}) {
   if (openPanel && chrome.sidePanel) await chrome.sidePanel.open({ tabId: tab.id });
   const settings = await getSettings();
   const item = settings.menuItems[index];
@@ -937,9 +988,9 @@ async function runPromptTemplate(tab, index, selectionText = "", { openPanel = t
     displayContext: context,
     title: item.title,
     processed: true,
-    model: item.model || settings.defaultPromptModel,
-    thinking: normalizeThinking(item.thinking, settings.defaultThinking),
-    reasoningMaxTokens: Number(item.reasoningMaxTokens || settings.defaultReasoningMaxTokens) || 2000,
+    model: model || item.model || settings.defaultPromptModel,
+    thinking: normalizeThinking(thinking ?? item.thinking, settings.defaultThinking),
+    reasoningMaxTokens: Number(reasoningMaxTokens || item.reasoningMaxTokens || settings.defaultReasoningMaxTokens) || 2000,
     context: { type: "none" },
     contextForHistory: context,
     temporary,
@@ -978,7 +1029,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     switch (message.action) {
       case "UPDATE_AI_CONTEXT_MENUS":
-        createContextMenus((await getSettings()).menuItems);
+        await createContextMenus((await getSettings()).menuItems);
         return { ok: true };
       case "FETCH_OPENROUTER_MODELS":
         return { ok: true, models: await fetchOpenRouterModels(message) };
@@ -1002,7 +1053,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case "RUN_AI_PROMPT": {
         const targetTabId = message.tabId || tabId;
         if (!targetTabId) return { ok: false };
-        runPromptTemplate({ id: targetTabId }, Number(message.index), message.selectionText || "", { openPanel: false, temporary: Boolean(message.temporary) }).catch(reportChatError(targetTabId));
+        runPromptTemplate({ id: targetTabId }, Number(message.index), message.selectionText || "", {
+          openPanel: false, temporary: Boolean(message.temporary),
+          model: message.model, thinking: message.thinking, reasoningMaxTokens: message.reasoningMaxTokens
+        }).catch(reportChatError(targetTabId));
         return { ok: true };
       }
       case "START_AI_CHAT": {
@@ -1043,13 +1097,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       case "AI_SELECTION_CHANGED": {
         if (!tabId) return { ok: false };
+        // Every frame reports its own selection; a frame that merely lost the
+        // selection to another frame must not clear what the user selected there.
+        const frameId = sender.frameId ?? 0, owner = selectionOwners.get(tabId);
+        if (message.selectionText) selectionOwners.set(tabId, frameId);
+        else if (owner != null && owner !== frameId) return { ok: true };
+        else selectionOwners.delete(tabId);
         chrome.runtime.sendMessage({ action: "AI_SELECTION_UPDATED", sourceTabId: tabId, selectionText: message.selectionText || "" }).catch(() => {});
         return { ok: true };
       }
       case "GET_TAB_SELECTION": {
         const targetTabId = message.tabId || tabId;
         if (!targetTabId || !(await ensureContentScript(targetTabId))) return { ok: false, selectionText: "" };
-        return { ok: true, ...(await sendToTab(targetTabId, { action: "GET_AI_SELECTION" })) };
+        return { ok: true, selectionText: await readTabSelection(targetTabId) };
       }
       case "PREVIEW_PAGE_CONTEXT": {
         const targetTabId = message.tabId || tabId;
@@ -1152,6 +1212,7 @@ chrome.tabs.onRemoved.addListener(tabId => {
   stopGeneration(tabId);
   sessions.delete(tabId);
   drafts.delete(tabId);
+  selectionOwners.delete(tabId);
   if (chrome.storage.session) chrome.storage.session.remove(`chat_${tabId}`);
 });
 
