@@ -59,8 +59,8 @@ async function renderUpdateBar() {
   $("updateBar").classList.toggle("hidden", !latest || updateDismissed === latest);
   if (!latest) return;
   $("updateText").innerHTML = `Доступна версия <strong>${escapeHtml(latest)}</strong> · у вас ${escapeHtml(chrome.runtime.getManifest().version)}`;
-  $("updateText").title = "Скачайте архив (или выполните git pull), замените файлы в папке расширения, затем нажмите «Обновить» на карточке AI Text Tools в chrome://extensions и перезагрузите открытые вкладки.";
-  $("updateDownload").href = UPDATE_ZIP_URL;
+  $("updateText").title = "Скачайте ZIP со страницы релиза (или выполните git pull), замените файлы в папке расширения, затем нажмите «Обновить» на карточке AI Text Tools в chrome://extensions и перезагрузите открытые вкладки.";
+  $("updateDownload").href = UPDATE_DOWNLOAD_URL;
   $("updateDismiss").dataset.version = latest;
 }
 $("updateDismiss").innerHTML = icon("x");

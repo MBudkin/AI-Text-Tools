@@ -326,7 +326,8 @@ function highlightCode(code) {
 /* ---------- Extension updates ---------- */
 
 const UPDATE_REPO_URL = "https://github.com/MBudkin/AI-Text-Tools";
-const UPDATE_ZIP_URL = `${UPDATE_REPO_URL}/archive/refs/heads/main.zip`;
+// The latest release page holds a ZIP with only the extension files and the changelog.
+const UPDATE_DOWNLOAD_URL = `${UPDATE_REPO_URL}/releases/latest`;
 
 function compareVersions(a, b) {
   const left = String(a || "").split(".").map(Number), right = String(b || "").split(".").map(Number);

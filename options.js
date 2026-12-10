@@ -335,7 +335,7 @@ async function renderUpdateStatus() {
 }
 
 byId("openRepo").href = UPDATE_REPO_URL;
-byId("updateZip").href = UPDATE_ZIP_URL;
+byId("updateZip").href = UPDATE_DOWNLOAD_URL;
 byId("openExtensions").addEventListener("click", openExtensionsPage);
 byId("checkUpdate").addEventListener("click", async () => {
   const button = byId("checkUpdate");
